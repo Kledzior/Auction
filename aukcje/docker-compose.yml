@@ -1,0 +1,49 @@
+# Trzy węzły Cassandry i kontener z naszym programem.
+# Węzły startują po kolei, bo Cassandra nie lubi dołączania kilku naraz.
+x-cassandra: &cassandra
+  image: cassandra:4.1
+  environment: &env
+    CASSANDRA_CLUSTER_NAME: aukcje
+    CASSANDRA_SEEDS: cassandra1
+    MAX_HEAP_SIZE: 512M
+    HEAP_NEWSIZE: 128M
+  healthcheck:
+    test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES'"]
+    interval: 10s
+    timeout: 10s
+    retries: 40
+
+services:
+  cassandra1:
+    <<: *cassandra
+  cassandra2:
+    <<: *cassandra
+    depends_on:
+      cassandra1: {condition: service_healthy}
+  cassandra3:
+    <<: *cassandra
+    depends_on:
+      cassandra2: {condition: service_healthy}
+
+  app:
+    image: python:3.13-slim
+    profiles: [app]
+    working_dir: /app
+    # Przy pierwszym uruchomieniu instaluje sterownik, potem bierze go z wolumenu.
+    entrypoint:
+      - sh
+      - -c
+      - '[ -d /deps/cassandra ] || pip install -q --root-user-action=ignore --target /deps cassandra-driver==3.30.1 && exec "$$@"'
+      - --
+    command: ["python", "stress.py"]
+    environment:
+      CASSANDRA_HOSTS: cassandra1,cassandra2,cassandra3
+      PYTHONPATH: /deps
+    volumes:
+      - .:/app
+      - deps:/deps
+    depends_on:
+      cassandra3: {condition: service_healthy}
+
+volumes:
+  deps:

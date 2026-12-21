@@ -1,0 +1,93 @@
+"""Zapytania do Cassandry. Nigdzie nie ma lightweight transactions (IF ...)."""
+
+import time
+import uuid
+from collections import namedtuple
+
+from cassandra import ConsistencyLevel
+from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile
+from cassandra.policies import DCAwareRoundRobinPolicy, TokenAwarePolicy
+from cassandra.util import unix_time_from_uuid1
+
+Auction = namedtuple("Auction", "id name start_price step timeout created_at")
+# Aktualny stan licytacji. bid_id jest tylko w wersji poprawionej.
+State = namedtuple("State", "price leader bid_at bid_id")
+
+KEYSPACE = "aukcje"
+
+SCHEMA = [
+    # Opis aukcji, nie zmienia się po utworzeniu.
+    """CREATE TABLE IF NOT EXISTS auctions (
+        auction_id uuid PRIMARY KEY,
+        name text, start_price int, step int, timeout double, created_at double)""",
+    # Wersja naiwna: jeden wiersz na aukcję, każda oferta go NADPISUJE.
+    """CREATE TABLE IF NOT EXISTS auction_state (
+        auction_id uuid PRIMARY KEY,
+        price int, leader text, bid_at double)""",
+    # Wersja poprawiona: każda oferta to NOWY wiersz, nic się nie nadpisuje.
+    # Sortowanie sprawia, że pierwszy wiersz to zawsze zwycięska oferta:
+    # najwyższa kwota, a przy remisie wcześniejszy bid_id (timeuuid).
+    """CREATE TABLE IF NOT EXISTS bids (
+        auction_id uuid, amount int, bid_id timeuuid, user_name text,
+        PRIMARY KEY (auction_id, amount, bid_id))
+        WITH CLUSTERING ORDER BY (amount DESC, bid_id ASC)""",
+]
+
+
+class CassandraStore:
+    def __init__(self, hosts, replication_factor):
+        # QUORUM przy zapisie i odczycie: odczyt widzi każdy potwierdzony zapis.
+        profile = ExecutionProfile(
+            consistency_level=ConsistencyLevel.QUORUM,
+            load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy("datacenter1")),
+            request_timeout=15,
+        )
+        self._cluster = Cluster(hosts, execution_profiles={EXEC_PROFILE_DEFAULT: profile})
+        self._session = self._cluster.connect()
+        self._session.execute(
+            f"CREATE KEYSPACE IF NOT EXISTS {KEYSPACE} WITH replication = "
+            f"{{'class': 'SimpleStrategy', 'replication_factor': {int(replication_factor)}}}")
+        self._session.set_keyspace(KEYSPACE)
+        for table in SCHEMA:
+            self._session.execute(table)
+
+        prepare = self._session.prepare
+        self._insert_auction = prepare(
+            "INSERT INTO auctions (auction_id, name, start_price, step, timeout, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)")
+        self._select_state = prepare(
+            "SELECT price, leader, bid_at FROM auction_state WHERE auction_id = ?")
+        self._update_state = prepare(
+            "UPDATE auction_state SET price = ?, leader = ?, bid_at = ? WHERE auction_id = ?")
+        self._select_top = prepare(
+            "SELECT amount, bid_id, user_name FROM bids WHERE auction_id = ? LIMIT 1")
+        self._insert_bid = prepare(
+            "INSERT INTO bids (auction_id, amount, bid_id, user_name) VALUES (?, ?, ?, ?)")
+
+    def close(self):
+        self._cluster.shutdown()
+
+    def create_auction(self, name, start_price, step, timeout):
+        auction = Auction(uuid.uuid4(), name, start_price, step, timeout, time.time())
+        self._session.execute(self._insert_auction, auction)
+        return auction
+
+    # --- wersja naiwna ---
+
+    def read_state(self, auction):
+        row = self._session.execute(self._select_state, (auction.id,)).one()
+        return State(row.price, row.leader, row.bid_at, None) if row else None
+
+    def overwrite_state(self, auction, price, user):
+        self._session.execute(self._update_state, (price, user, time.time(), auction.id))
+
+    # --- wersja poprawiona ---
+
+    def read_top_bid(self, auction):
+        row = self._session.execute(self._select_top, (auction.id,)).one()
+        if row is None:
+            return None
+        return State(row.amount, row.user_name, unix_time_from_uuid1(row.bid_id), row.bid_id)
+
+    def insert_bid(self, auction, amount, bid_id, user):
+        self._session.execute(self._insert_bid, (auction.id, amount, bid_id, user))
