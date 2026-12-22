@@ -1,12 +1,14 @@
 """Zapytania do Cassandry. Nigdzie nie ma lightweight transactions (IF ...)."""
 
+import statistics
 import time
 import uuid
 from collections import namedtuple
 
-from cassandra import ConsistencyLevel
-from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile
-from cassandra.policies import DCAwareRoundRobinPolicy, TokenAwarePolicy
+from cassandra import ConsistencyLevel, DriverException
+from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile, NoHostAvailable
+from cassandra.policies import (ConstantSpeculativeExecutionPolicy, DCAwareRoundRobinPolicy,
+                                TokenAwarePolicy)
 from cassandra.util import unix_time_from_uuid1
 
 Auction = namedtuple("Auction", "id name start_price step timeout created_at")
@@ -41,6 +43,9 @@ class CassandraStore:
             consistency_level=ConsistencyLevel.QUORUM,
             load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy("datacenter1")),
             request_timeout=15,
+            # Gdy węzeł milczy 200 ms, pytamy równolegle następny. Bez tego jeden
+            # zawieszony węzeł zatrzymuje wszystkie wątki.
+            speculative_execution_policy=ConstantSpeculativeExecutionPolicy(0.2, 2),
         )
         self._cluster = Cluster(hosts, execution_profiles={EXEC_PROFILE_DEFAULT: profile})
         self._session = self._cluster.connect()
@@ -63,12 +68,43 @@ class CassandraStore:
             "SELECT amount, bid_id, user_name FROM bids WHERE auction_id = ? LIMIT 1")
         self._insert_bid = prepare(
             "INSERT INTO bids (auction_id, amount, bid_id, user_name) VALUES (?, ?, ?, ?)")
+        self._delete_bid = prepare(
+            "DELETE FROM bids WHERE auction_id = ? AND amount = ? AND bid_id = ?")
+        # Powtórzenie żadnego z tych zapytań niczego nie psuje. Sterownik musi
+        # o tym wiedzieć, inaczej nie wyśle ich do drugiego węzła.
+        for statement in (self._insert_auction, self._select_state, self._update_state,
+                          self._select_top, self._insert_bid, self._delete_bid):
+            statement.is_idempotent = True
+
+        self._clock_offset = self._measure_clock()
 
     def close(self):
         self._cluster.shutdown()
 
+    # --- wspólny zegar ---
+
+    def _measure_clock(self):
+        """Mediana zegarów węzłów względem naszego. Jeden zły zegar nie zaszkodzi."""
+        offsets = []
+        for host in self._cluster.metadata.all_hosts():
+            try:
+                start = time.monotonic()
+                row = self._session.execute("SELECT now() AS t FROM system.local",
+                                            host=host, timeout=2).one()
+                middle = (start + time.monotonic()) / 2
+                offsets.append(unix_time_from_uuid1(row.t) - middle)
+            except (DriverException, NoHostAvailable):
+                pass  # węzeł nie działa, pytamy pozostałe
+        if not offsets:
+            raise RuntimeError("Żaden węzeł nie podał czasu")
+        return statistics.median(offsets)
+
+    def now(self):
+        """Czas bazy. monotonic() nie reaguje na zmianę daty na tym komputerze."""
+        return time.monotonic() + self._clock_offset
+
     def create_auction(self, name, start_price, step, timeout):
-        auction = Auction(uuid.uuid4(), name, start_price, step, timeout, time.time())
+        auction = Auction(uuid.uuid4(), name, start_price, step, timeout, self.now())
         self._session.execute(self._insert_auction, auction)
         return auction
 
@@ -79,7 +115,7 @@ class CassandraStore:
         return State(row.price, row.leader, row.bid_at, None) if row else None
 
     def overwrite_state(self, auction, price, user):
-        self._session.execute(self._update_state, (price, user, time.time(), auction.id))
+        self._session.execute(self._update_state, (price, user, self.now(), auction.id))
 
     # --- wersja poprawiona ---
 
@@ -91,3 +127,6 @@ class CassandraStore:
 
     def insert_bid(self, auction, amount, bid_id, user):
         self._session.execute(self._insert_bid, (auction.id, amount, bid_id, user))
+
+    def delete_bid(self, auction, amount, bid_id):
+        self._session.execute(self._delete_bid, (auction.id, amount, bid_id))

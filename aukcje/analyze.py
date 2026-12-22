@@ -68,6 +68,8 @@ def analyze(requests, results):
         "anomalie_proc": round(100 * bad / total, 2) if total else 0,
         "zly_wynik": f"{wrong}/{len(results)}",
         "mediana_ms": round(1000 * times[len(times) // 2], 1) if times else 0,
+        "wycofane": sum(r["decision"] == "wycofana" for r in requests),
+        "niepewne": sum(r["decision"] == "niepewna" for r in requests),
         "bledy": sum(r["decision"] == "blad" for r in requests),
     }
 

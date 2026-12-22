@@ -7,7 +7,34 @@ Nie używamy lightweight transactions.
 | --- | --- |
 | naiwny | SELECT, sprawdzenie, UPDATE jednego wiersza |
 | sprawdzenie | SELECT, INSERT nowej oferty, ponowny SELECT |
-| sprawdzenie+czekanie | to samo, ale przed ponownym SELECT czeka `--delay` ms |
+| sprawdzenie+czekanie | to samo, ale przed ponownym SELECT czeka `--delay` ms, a spóźnione oferty się wycofują |
+
+## Jak działa wersja z czekaniem
+
+`delay` to umowa między klientami: zapis dociera najpóźniej `delay` po czasie z `bid_id`.
+Kto się spóźni, usuwa swoją ofertę (`wycofana`). Dlatego:
+
+- po odczekaniu `delay` widać już wszystkie oferty z wcześniejszym `bid_id`,
+  więc dwie osoby nie usłyszą "prowadzisz" przy tej samej kwocie,
+- wynik jest ostateczny po `timeout + delay` od ostatniej oferty, a oferta
+  zapisana później nie zmienia zwycięzcy.
+
+Pozostałe zabezpieczenia:
+
+- **Timeout zapisu**: ponawiamy INSERT z tym samym `bid_id`, więc nie powstanie druga
+  oferta. Gdy to nie pomaga, wycofujemy ją. DELETE ma późniejszy znacznik czasu, więc
+  wygra też z zapisem, który wciąż jest w drodze (last write wins).
+- **Zawieszony węzeł**: po 200 ms sterownik pyta równolegle następny węzeł.
+- **Zegary**: klient liczy czas według mediany zegarów węzłów, zmierzonej przy starcie.
+  Zły zegar klienta albo jednego z trzech węzłów nie przeszkadza.
+
+Znane ograniczenia (pełne rozwiązanie wymagałoby LWT):
+
+- Spóźniona oferta jest przez chwilę widoczna, zanim się wycofa. Ktoś może w tym czasie
+  usłyszeć "odrzucona", a potem jednak wygrać. `zly_wynik` liczy taki przypadek.
+- Gdy nie działa większość węzłów dłużej niż `timeout`, aukcja kończy się z ostatnią
+  ofertą, która zdążyła dotrzeć do bazy. Nie przedłużamy jej.
+- Zegary mierzymy raz, więc zmiana czasu na większości węzłów w trakcie testu zaszkodzi.
 
 ## Uruchomienie (Docker, 3 węzły, ok. 4 GB RAM)
 
@@ -22,11 +49,20 @@ Za słaby komputer? Jeden węzeł:
     docker compose up -d --wait cassandra1
     docker compose run --rm --no-deps app python stress.py --rf 1
 
+## Test z awarią węzłów
+
+    python awaria.py pause cassandra3 --seconds 4
+    python awaria.py pause cassandra2 cassandra3 --seconds 8
+    python awaria.py kill cassandra3
+
+Uruchamiać na komputerze z Dockerem (nie w kontenerze). Wyniki trafiają do `logs/awaria`.
+
 ## Parametry
 
     python stress.py --threads 20 --requests 100 --auctions 5 --delay 50 --timeout 5
 
-Mniej aukcji albo więcej wątków = więcej konfliktów.
+Mniej aukcji albo więcej wątków = więcej konfliktów. Jeden tryb: `--modes naiwny`.
+Dużo wycofanych ofert oznacza, że `--delay` jest za krótki dla tej sieci.
 
 ## Logi
 
@@ -38,10 +74,11 @@ i `podsumowanie.csv`. Ponowna analiza bez bazy: `python analyze.py logs`.
 - **anomalie_proc**: jaki % przyjętych ofert to anomalie
 - **zly_wynik**: aukcje, w których zwycięzca w bazie to nie jedyna osoba
   z potwierdzoną najwyższą ofertą
-- **bledy**: żądania zakończone wyjątkiem (np. timeout); gdy nie jest to 0,
-  powtórz test, bo nie wiadomo, czy taki zapis dotarł do bazy
+- **wycofane**: zapis nie dotarł na czas i klient usunął swoją ofertę
+- **niepewne**: baza nie odpowiadała tak długo, że nie wiadomo, czy oferta w niej została
+- **bledy**: żądania zakończone wyjątkiem (np. timeout)
 
 ## Pliki
 
 `store.py` tabele i zapytania, `bidding.py` oba algorytmy, `stress.py` wątki i logi,
-`analyze.py` liczenie anomalii, `test_aukcje.py` testy na atrapie bazy.
+`analyze.py` liczenie anomalii, `awaria.py` test z awarią węzłów, `test_aukcje.py` testy na atrapie bazy.

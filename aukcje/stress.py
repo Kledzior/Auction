@@ -33,7 +33,7 @@ def run_mode(store, mode, args):
         barrier.wait()
         for _ in range(args.requests):
             auction, jump = random.choice(auctions), random.randint(0, 2)
-            start, amount = time.time(), None
+            start, amount = store.now(), None
             try:
                 if naive:
                     decision, amount = naive_bid(store, auction, user, jump)
@@ -42,7 +42,7 @@ def run_mode(store, mode, args):
             except Exception as error:  # np. timeout; test ma lecieć dalej
                 decision = "blad"
                 print(f"{user}: {error}", file=sys.stderr)
-            logs[number].append((start, time.time(), auction.id, user, amount, decision))
+            logs[number].append((start, store.now(), auction.id, user, amount, decision))
 
     threads = [threading.Thread(target=bidder, args=(n,)) for n in range(args.threads)]
     for thread in threads:
@@ -50,17 +50,17 @@ def run_mode(store, mode, args):
     for thread in threads:
         thread.join()
 
-    # Nikt już nie licytuje, więc czekamy, aż aukcje same się zakończą.
-    time.sleep(args.timeout + 0.1)
+    # Nikt już nie licytuje, więc czekamy, aż wyniki będą ostateczne.
+    time.sleep(args.timeout + delay + 0.1)
     results = []
     for auction in auctions:
         state = store.read_state(auction) if naive else store.read_top_bid(auction)
-        if not is_over(auction, state):
+        if not is_over(auction, state, store.now(), delay):
             print(f"Uwaga: aukcja {auction.name} jeszcze trwa", file=sys.stderr)
         results.append((auction.id, auction.name, state.price if state else "",
                         state.leader if state else ""))
 
-    Path(args.logs).mkdir(exist_ok=True)
+    Path(args.logs).mkdir(parents=True, exist_ok=True)
     save(args.logs, mode, ["start", "end", "auction", "user", "amount", "decision"],
          sorted((row for log in logs for row in log), key=lambda row: row[0]))
     save(args.logs, f"{mode}_wyniki", ["auction", "name", "price", "leader"], results)
@@ -79,11 +79,13 @@ def parse_args(argv=None):
     parser.add_argument("--requests", type=int, default=100, help="żądań na wątek")
     parser.add_argument("--auctions", type=int, default=5, help="aukcji naraz")
     parser.add_argument("--delay", type=float, default=50,
-                        help="czekanie przed ponownym SELECT, w ms")
+                        help="ile ms zapis ma na dotarcie; tyle też czekamy przed ponownym SELECT")
     parser.add_argument("--timeout", type=float, default=5,
                         help="aukcja kończy się tyle sekund po ostatniej ofercie")
     parser.add_argument("--rf", type=int, default=3, help="replication factor")
     parser.add_argument("--hosts", default=os.environ.get("CASSANDRA_HOSTS", "127.0.0.1"))
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES, metavar="TRYB",
+                        help=f"które tryby uruchomić: {', '.join(MODES)}")
     parser.add_argument("--logs", default="logs", help="katalog na logi")
     return parser.parse_args(argv)
 
@@ -94,7 +96,7 @@ def main():
     args = parse_args()
     store = CassandraStore(args.hosts.split(","), args.rf)
     try:
-        for mode in MODES:
+        for mode in args.modes:
             print(f"Test: {mode} ({args.threads} wątków x {args.requests} żądań)", flush=True)
             run_mode(store, mode, args)
     finally:

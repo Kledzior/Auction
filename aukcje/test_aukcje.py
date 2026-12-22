@@ -11,10 +11,15 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+
+from cassandra import OperationTimedOut, WriteTimeout
+from cassandra.util import uuid_from_time
 
 from analyze import MODES, analyze, read_csv, summarize
-from bidding import ACCEPTED, ENDED, LEADING, checked_bid, naive_bid
-from store import Auction, State, unix_time_from_uuid1
+from bidding import (ACCEPTED, ENDED, LEADING, UNCERTAIN, WITHDRAWN, checked_bid, is_over,
+                     naive_bid)
+from store import Auction, CassandraStore, State, unix_time_from_uuid1
 from stress import parse_args, run_mode
 
 
@@ -23,6 +28,9 @@ class MemoryStore:
         self.latency = latency
         self.state, self.bids = {}, {}
         self.lock = threading.Lock()
+
+    def now(self):
+        return time.time()
 
     def _network(self):
         delay = random.uniform(0, self.latency)
@@ -57,7 +65,14 @@ class MemoryStore:
     def insert_bid(self, auction, amount, bid_id, user):
         self._network()
         with self.lock:
-            self.bids[auction.id].append((amount, bid_id, user))
+            if (amount, bid_id, user) not in self.bids[auction.id]:  # upsert
+                self.bids[auction.id].append((amount, bid_id, user))
+        self._network()
+
+    def delete_bid(self, auction, amount, bid_id):
+        self._network()
+        with self.lock:
+            self.bids[auction.id] = [bid for bid in self.bids[auction.id] if bid[1] != bid_id]
         self._network()
 
 
@@ -85,6 +100,23 @@ class AnalyzeTest(unittest.TestCase):
         stats = self.check([request(0, 1, "Ala", 1300), request(2, 3, "Jan", 1100)],
                            "Jan", 1100)
         self.assertEqual((stats["cofniecia"], stats["zly_wynik"]), (1, "1/1"))
+
+
+class ClockTest(unittest.TestCase):
+    def test_jeden_zly_zegar_i_jeden_martwy_wezel(self):
+        """Każdy "węzeł" to przesunięcie jego zegara, None to węzeł, który nie działa."""
+        def execute(query, host, timeout):
+            if host is None:
+                raise OperationTimedOut()
+            row = SimpleNamespace(t=uuid_from_time(time.time() + host))
+            return SimpleNamespace(one=lambda: row)
+
+        store = CassandraStore.__new__(CassandraStore)
+        store._session = SimpleNamespace(execute=execute)
+        store._cluster = SimpleNamespace(
+            metadata=SimpleNamespace(all_hosts=lambda: [0, -3600, None, 0]))
+        store._clock_offset = store._measure_clock()
+        self.assertAlmostEqual(store.now(), time.time(), delta=0.05)
 
 
 class BiddingTest(unittest.TestCase):
@@ -125,6 +157,55 @@ class BiddingTest(unittest.TestCase):
             ala.join()
             self.assertEqual(accepted, winners)
 
+    def test_oferta_zapisana_po_koncu_aukcji(self):
+        """Jan zdążył sprawdzić czas, ale zapis dotarł, gdy Ala już wygrała."""
+        class SlowStore(MemoryStore):
+            def insert_bid(self, auction, amount, bid_id, user):
+                if user == "Jan":
+                    time.sleep(0.5)
+                super().insert_bid(auction, amount, bid_id, user)
+
+        store = SlowStore(0)
+        auction = store.create_auction("Mustang", 1000, 100, 0.3)
+        checked_bid(store, auction, "Ala", 0, 0.05)
+        self.assertEqual(checked_bid(store, auction, "Jan", 0, 0.05)[0], WITHDRAWN)
+        top = store.read_top_bid(auction)
+        self.assertEqual(top.leader, "Ala")
+        self.assertTrue(is_over(auction, top, store.now(), 0.05))
+
+    def test_wynik_ostateczny_dopiero_po_delay(self):
+        store = MemoryStore(0)
+        auction = store.create_auction("Mustang", 1000, 100, 1)
+        end = auction.created_at + auction.timeout
+        self.assertTrue(is_over(auction, None, end + 0.03))
+        self.assertFalse(is_over(auction, None, end + 0.03, 0.05))
+        self.assertTrue(is_over(auction, None, end + 0.07, 0.05))
+
+    def test_timeout_zapisu(self):
+        """Zapis dotarł, ale klient dostał błąd: raz, a potem za każdym razem."""
+        class BrokenStore(MemoryStore):
+            def __init__(self, failures, delete_works=True):
+                super().__init__(0)
+                self.failures, self.delete_works = failures, delete_works
+
+            def insert_bid(self, *args):
+                super().insert_bid(*args)
+                if self.failures:
+                    self.failures -= 1
+                    raise WriteTimeout("test", write_type=0)
+
+            def delete_bid(self, *args):
+                if not self.delete_works:
+                    raise WriteTimeout("test", write_type=0)
+                super().delete_bid(*args)
+
+        for store, expected, left in ((BrokenStore(1), ACCEPTED, 1),
+                                      (BrokenStore(99), WITHDRAWN, 0),
+                                      (BrokenStore(99, delete_works=False), UNCERTAIN, 1)):
+            auction = store.create_auction("Mustang", 1000, 100, 5)
+            self.assertEqual(checked_bid(store, auction, "Jan", 0, 0.5), (expected, 1000))
+            self.assertEqual(len(store.bids[auction.id]), left)
+
     def test_stress_na_atrapie(self):
         with tempfile.TemporaryDirectory() as logs:
             args = parse_args(["--requests", "50", "--timeout", "1", "--delay", "30",
@@ -139,7 +220,7 @@ class BiddingTest(unittest.TestCase):
         naive, check, wait = (stats[mode] for mode in MODES)
         self.assertGreater(naive["podwojne"], 0)
         self.assertLess(check["anomalie_proc"], naive["anomalie_proc"])
-        self.assertLess(wait["anomalie_proc"], naive["anomalie_proc"] / 10)
+        self.assertEqual((wait["anomalie_proc"], wait["zly_wynik"]), (0, "0/5"))
         self.assertEqual(check["cofniecia"] + wait["cofniecia"], 0)
 
 
