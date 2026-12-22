@@ -66,6 +66,18 @@ def run_mode(store, mode, args):
     save(args.logs, f"{mode}_wyniki", ["auction", "name", "price", "leader"], results)
 
 
+def add_lag(store, percent):
+    """Udaje lagi: tyle procent ofert wychodzi do bazy 20-45 ms po nadaniu bid_id."""
+    insert = store.insert_bid
+
+    def late_insert(*bid):
+        if random.random() * 100 < percent:
+            time.sleep(random.uniform(0.020, 0.045))
+        insert(*bid)
+
+    store.insert_bid = late_insert
+
+
 def save(directory, name, header, rows):
     with open(Path(directory) / f"{name}.csv", "w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
@@ -82,6 +94,7 @@ def parse_args(argv=None):
                         help="ile ms zapis ma na dotarcie; tyle też czekamy przed ponownym SELECT")
     parser.add_argument("--timeout", type=float, default=5,
                         help="aukcja kończy się tyle sekund po ostatniej ofercie")
+    parser.add_argument("--lag", type=float, default=0, help="ile %% ofert sztucznie opóźnić")
     parser.add_argument("--rf", type=int, default=3, help="replication factor")
     parser.add_argument("--hosts", default=os.environ.get("CASSANDRA_HOSTS", "127.0.0.1"))
     parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES, metavar="TRYB",
@@ -95,6 +108,8 @@ def main():
 
     args = parse_args()
     store = CassandraStore(args.hosts.split(","), args.rf)
+    if args.lag:
+        add_lag(store, args.lag)
     try:
         for mode in args.modes:
             print(f"Test: {mode} ({args.threads} wątków x {args.requests} żądań)", flush=True)

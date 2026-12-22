@@ -1,4 +1,4 @@
-tryb,zadania,przyjete,podwojne,cofniecia,anomalie_proc,zly_wynik,mediana_ms,bledy
-naiwny,2000,1913,891,66,47.57,1/5,38.9,0
-sprawdzenie,2000,743,0,0,0.0,0/5,52.8,0
-sprawdzenie+czekanie,2000,112,0,0,0.0,0/5,74.1,0
+tryb,zadania,przyjete,podwojne,cofniecia,anomalie_proc,zly_wynik,mediana_ms,wycofane,niepewne,bledy
+naiwny,2000,1917,828,73,44.39,2/5,7.1,0,0,0
+sprawdzenie,2000,686,0,0,0.0,0/5,11.7,0,0,0
+sprawdzenie+czekanie,2000,72,0,0,0.0,0/5,64.0,0,0,0

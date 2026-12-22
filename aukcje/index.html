@@ -29,8 +29,7 @@ button:disabled { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #nodes { display: flex; flex-wrap: wrap; gap: 4px 16px; list-style: none; margin: 12px 0 0; padding: 0; font-size: .85rem; color: var(--muted); }
 #nodes .down { color: var(--bad); font-weight: 600; }
-#error, #form-error { color: var(--bad); font-weight: 600; margin: 12px 0 0; }
-form { display: grid; grid-template-columns: 3fr 1fr 1fr 1fr auto; gap: 12px; align-items: end; margin-top: 24px; }
+#error { color: var(--bad); font-weight: 600; margin: 12px 0 0; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; align-items: start; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 10px; min-width: 0; }
 .card h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
@@ -48,9 +47,7 @@ form { display: grid; grid-template-columns: 3fr 1fr 1fr 1fr auto; gap: 12px; al
 .history { margin: 0; padding: 0; list-style: none; font-size: .85rem; font-variant-numeric: tabular-nums; }
 .history li { display: flex; gap: 12px; padding: 4px 0; border-top: 1px solid var(--line); }
 .history span:last-child { margin-left: auto; overflow-wrap: anywhere; }
-.empty { color: var(--muted); }
 footer { height: 40px; }
-@media (max-width: 760px) { form { grid-template-columns: 1fr 1fr 1fr; } form label:first-child, form button { grid-column: 1 / -1; } }
 </style>
 </head>
 <body>
@@ -61,17 +58,9 @@ footer { height: 40px; }
 <main>
   <ul id="nodes" aria-label="Węzły klastra"></ul>
   <p id="error" role="alert" hidden></p>
-  <form id="new">
-    <label>Co wystawiasz <input name="name" required maxlength="60" placeholder="Ford Mustang 1967"></label>
-    <label>Cena startowa <input name="start" type="number" min="1" value="1000" required></label>
-    <label>Krok <input name="step" type="number" min="1" value="100" required></label>
-    <label>Czas (s) <input name="timeout" type="number" min="5" max="3600" value="60" required></label>
-    <button class="main">Wystaw</button>
-  </form>
-  <p id="form-error" role="alert" hidden></p>
   <h2>Trwające</h2>
+  <p class="time" id="next"></p>
   <div class="grid" id="open"></div>
-  <p class="empty" id="none" hidden>Nic się teraz nie licytuje. Wystaw coś powyżej.</p>
   <h2 id="closed-title" hidden>Zakończone</h2>
   <div class="grid" id="closed"></div>
 </main>
@@ -108,7 +97,7 @@ async function api(path, data) {
   return result;
 }
 
-function showError(text, where = "#error") { $(where).textContent = text; $(where).hidden = !text; }
+function showError(text) { $("#error").textContent = text; $("#error").hidden = !text; }
 
 function makeCard() {
   const root = $("#card").content.cloneNode(true).firstElementChild;
@@ -182,13 +171,14 @@ async function loadHistory(card) {
   } catch { /* o błędzie bazy powie refresh() */ }
 }
 
-let latest = 0;
+let latest = 0, nextAt = 0;  // nextAt: kiedy pojawi się następna aukcja
 async function refresh() {
   const number = ++latest;
   try {
     const state = await api("/api/state");
     if (number !== latest) return;  // w międzyczasie wysłano nowsze zapytanie
     showError("");
+    nextAt = performance.now() + 1000 * state.next;
     $("#nodes").replaceChildren(...state.nodes.map((node) => Object.assign(
       document.createElement("li"), { className: node.up ? "" : "down",
         textContent: `${node.address} ${node.up ? "działa" : "nie działa"}` })));
@@ -212,26 +202,17 @@ async function refresh() {
       if (card.root.parentElement !== place) place.prepend(card.root);
       open += data.status !== "koniec";
     }
-    $("#none").hidden = open > 0;
     $("#closed-title").hidden = open === state.auctions.length;
   } catch (error) {
     if (number === latest) showError(error instanceof TypeError ? "Brak połączenia z serwerem GUI." : error.message);
   }
 }
 
-$("#new").onsubmit = async (event) => {
-  event.preventDefault();
-  const form = event.target;
-  try {
-    await api("/api/auctions", Object.fromEntries(new FormData(form)));
-    form.elements.name.value = "";
-    showError("", "#form-error");
-    refresh();
-  } catch (error) { showError(error.message, "#form-error"); }
-};
-
 (async function loop() { await refresh(); setTimeout(loop, 1000); })();
-setInterval(() => cards.forEach((card) => card.data && draw(card)), 250);
+setInterval(() => {
+  cards.forEach((card) => card.data && draw(card));
+  if (nextAt) $("#next").textContent = `Następna aukcja za ${Math.ceil(Math.max(0, nextAt - performance.now()) / 1000)} s`;
+}, 250);
 </script>
 </body>
 </html>

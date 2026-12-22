@@ -7,8 +7,7 @@ from collections import namedtuple
 
 from cassandra import ConsistencyLevel, DriverException
 from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile, NoHostAvailable
-from cassandra.policies import (ConstantSpeculativeExecutionPolicy, DCAwareRoundRobinPolicy,
-                                TokenAwarePolicy)
+from cassandra.policies import ConstantSpeculativeExecutionPolicy, DCAwareRoundRobinPolicy
 from cassandra.util import unix_time_from_uuid1
 
 Auction = namedtuple("Auction", "id name start_price step timeout created_at")
@@ -56,11 +55,13 @@ class CassandraStore:
         # QUORUM przy zapisie i odczycie: odczyt widzi każdy potwierdzony zapis.
         profile = ExecutionProfile(
             consistency_level=ConsistencyLevel.QUORUM,
-            load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy("datacenter1")),
+            # Węzły po kolei. TokenAwarePolicy pytałaby w danej aukcji zawsze najpierw ten
+            # sam węzeł i gdyby milczał, wszystkie oferty w tej aukcji by się spóźniały.
+            load_balancing_policy=DCAwareRoundRobinPolicy("datacenter1"),
             request_timeout=15,
-            # Gdy węzeł milczy 200 ms, pytamy równolegle następny. Bez tego jeden
+            # Gdy węzeł milczy 100 ms, pytamy równolegle następny. Bez tego jeden
             # zawieszony węzeł zatrzymuje wszystkie wątki.
-            speculative_execution_policy=ConstantSpeculativeExecutionPolicy(0.2, 2),
+            speculative_execution_policy=ConstantSpeculativeExecutionPolicy(0.1, 2),
         )
         self._cluster = Cluster(hosts, execution_profiles={EXEC_PROFILE_DEFAULT: profile})
         self._session = self._cluster.connect()
@@ -106,6 +107,7 @@ class CassandraStore:
             statement.is_idempotent = True
 
         self._clock_offset = self._measure_clock()
+        self.last_round = None  # runda, której aukcję ten proces już zapisał (common.py)
 
     def close(self):
         self._cluster.shutdown()
@@ -134,20 +136,23 @@ class CassandraStore:
 
     # --- aukcje ---
 
-    def create_auction(self, name, start_price, step, timeout, listed=False):
-        """listed: czy pokazać na liście. Stress test nie chce tam swoich aukcji."""
+    def create_auction(self, name, start_price, step, timeout):
+        """Dla stress testu: aukcji nie ma na liście w konsoli i GUI."""
         auction = Auction(uuid.uuid4(), name, start_price, step, timeout, self.now())
         self._session.execute(self._insert_auction, auction)
-        if listed:
-            self._session.execute(self._insert_listed, (*auction, _day(auction.created_at)))
         return auction
+
+    def publish_auction(self, auction):
+        """Zapisuje gotową aukcję i pokazuje ją na liście."""
+        self._session.execute(self._insert_auction, auction)
+        self._session.execute(self._insert_listed, (*auction, _day(auction.created_at)))
 
     def get_auction(self, auction_id):
         row = self._session.execute(self._select_auction, (auction_id,)).one()
         return Auction(*row) if row else None
 
-    def list_auctions(self, limit=20):
-        """Najnowsze aukcje z dziś i wczoraj."""
+    def list_auctions(self, limit=60):
+        """Najnowsze aukcje z dziś i wczoraj. 60 to pół godziny, bo nowa jest co 30 s."""
         auctions = []
         for day in (_day(self.now()), _day(self.now() - 86400)):
             auctions += [Auction(*row) for row in

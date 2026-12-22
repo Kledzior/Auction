@@ -8,8 +8,8 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from common import (DB_ERRORS, add_connection_args, connect, describe_all, find_auction,
-                    new_auction, place_bid)
+from common import (DB_ERRORS, ROUND, add_connection_args, connect, describe_all, find_auction,
+                    place_bid)
 
 PAGE = Path(__file__).with_name("index.html")
 
@@ -23,7 +23,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/state":
             self.reply(lambda: {
                 "nodes": [{"address": address, "up": up} for address, up in self.store.nodes()],
-                "auctions": describe_all(self.store)})
+                "auctions": describe_all(self.store),
+                "next": ROUND - self.store.now() % ROUND})
         elif self.path.startswith("/api/bids/"):
             auction_id = self.path.removeprefix("/api/bids/")
             self.reply(lambda: [
@@ -33,32 +34,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        actions = {"/api/auctions": self.create, "/api/bid": self.bid}
-        if self.path not in actions:
+        if self.path != "/api/bid":
             self.send_error(404)
         # Inna strona nie wyśle takiego nagłówka bez zgody serwera (CORS).
         elif self.headers.get_content_type() != "application/json":
             self.send_error(415)
         else:
-            self.reply(actions[self.path])
+            self.reply(self.bid)
 
-    def body(self):
+    def bid(self):
         length = int(self.headers.get("Content-Length") or 0)
         if length > 10_000:
             raise ValueError("Za duże żądanie")
         data = json.loads(self.rfile.read(length))
         if not isinstance(data, dict):
             raise ValueError("Złe żądanie")
-        return data
-
-    def create(self):
-        data = self.body()
-        auction = new_auction(self.store, data.get("name"), data.get("start"),
-                              data.get("step"), data.get("timeout"))
-        return {"id": str(auction.id)}
-
-    def bid(self):
-        data = self.body()
         auction = find_auction(self.store, data.get("auction"))
         decision, message = place_bid(self.store, auction, data.get("user"), data.get("amount"))
         return {"decision": decision, "message": message}

@@ -1,5 +1,7 @@
 # Trzy węzły Cassandry i kontener z naszym programem.
 # Węzły startują po kolei, bo Cassandra nie lubi dołączania kilku naraz.
+name: aukcje
+
 x-cassandra: &cassandra
   image: cassandra:4.1
   environment: &env
@@ -39,6 +41,7 @@ services:
     environment:
       CASSANDRA_HOSTS: cassandra1,cassandra2,cassandra3
       PYTHONPATH: /deps
+      TZ: Europe/Warsaw  # godziny w konsoli
     volumes:
       - .:/app
       - deps:/deps

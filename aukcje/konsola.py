@@ -4,12 +4,10 @@ import argparse
 import time
 
 from common import (DB_ERRORS, add_connection_args, connect, describe, describe_all,
-                    find_auction, new_auction, place_bid)
+                    find_auction, place_bid)
 
 HELP = """\
-  lista                     aukcje z dziś i wczoraj
-  nowa NAZWA                nowa aukcja (cena 1000, krok 100, 60 s od ostatniej oferty)
-  nowa NAZWA; CENA; KROK; CZAS
+  lista                     trwające aukcje i 5 ostatnich zakończonych
   licytuj NR [KWOTA]        bez kwoty: najniższa możliwa
   historia NR               najwyższe oferty
   obserwuj NR               zmiany na żywo, Ctrl+C przerywa
@@ -24,7 +22,7 @@ class Console:
     def run(self, line):
         """Wykonuje jedno polecenie. Zwraca False, gdy użytkownik kończy."""
         command, _, rest = line.strip().partition(" ")
-        actions = {"lista": self.show_list, "nowa": self.create, "licytuj": self.bid,
+        actions = {"lista": self.show_list, "licytuj": self.bid,
                    "historia": self.history, "obserwuj": self.watch,
                    "pomoc": lambda _: print(HELP)}
         if command == "koniec":
@@ -44,8 +42,6 @@ class Console:
     def show_list(self, _=""):
         auctions = describe_all(self.store)
         self.ids = [auction["id"] for auction in auctions]
-        if not auctions:
-            print("Nie ma aukcji. Załóż pierwszą: nowa Ford Mustang 1967")
         for number, auction in enumerate(auctions, 1):
             print(f"{number:>3}. {auction['name']:<28} {self.status(auction)}")
 
@@ -62,11 +58,6 @@ class Console:
         if not number.isdigit() or not 1 <= int(number) <= len(self.ids):
             raise ValueError("Podaj numer aukcji z polecenia: lista")
         return find_auction(self.store, self.ids[int(number) - 1])
-
-    def create(self, rest):
-        auction = new_auction(self.store, *[part.strip() for part in rest.split(";")][:4])
-        print(f"Założono: {auction.name}")
-        self.show_list()
 
     def bid(self, rest):
         number, _, amount = rest.partition(" ")
