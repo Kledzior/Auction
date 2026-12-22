@@ -4,11 +4,16 @@ MemoryStore to atrapa bazy z losowym opóźnieniem i zacięciami. Służy tylko 
 wyniki do opisu projektu trzeba zmierzyć na prawdziwej Cassandrze.
 """
 
+import contextlib
+import io
+import json
 import random
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,8 +22,11 @@ from cassandra import OperationTimedOut, WriteTimeout
 from cassandra.util import uuid_from_time
 
 from analyze import MODES, analyze, read_csv, summarize
-from bidding import (ACCEPTED, ENDED, LEADING, UNCERTAIN, WITHDRAWN, checked_bid, is_over,
+from bidding import (ACCEPTED, ENDED, LEADING, TOO_LOW, UNCERTAIN, WITHDRAWN, checked_bid, is_over,
                      naive_bid)
+from common import describe, new_auction, place_bid
+from gui import make_server
+from konsola import Console
 from store import Auction, CassandraStore, State, unix_time_from_uuid1
 from stress import parse_args, run_mode
 
@@ -26,7 +34,7 @@ from stress import parse_args, run_mode
 class MemoryStore:
     def __init__(self, latency=0.004):
         self.latency = latency
-        self.state, self.bids = {}, {}
+        self.state, self.bids, self.auctions = {}, {}, {}
         self.lock = threading.Lock()
 
     def now(self):
@@ -38,10 +46,26 @@ class MemoryStore:
             delay *= 5
         time.sleep(delay)
 
-    def create_auction(self, name, start_price, step, timeout):
+    def create_auction(self, name, start_price, step, timeout, listed=False):
         auction = Auction(uuid.uuid4(), name, start_price, step, timeout, time.time())
         self.bids[auction.id] = []
+        self.auctions[auction.id] = auction
         return auction
+
+    def get_auction(self, auction_id):
+        return self.auctions.get(auction_id)
+
+    def list_auctions(self):
+        return list(self.auctions.values())[::-1]
+
+    def nodes(self):
+        return [("atrapa", True)]
+
+    def read_bids(self, auction, limit=10):
+        with self.lock:
+            bids = sorted(self.bids[auction.id], key=lambda bid: (-bid[0], bid[1].time))
+        return [State(amount, user, unix_time_from_uuid1(bid_id), bid_id)
+                for amount, bid_id, user in bids[:limit]]
 
     def read_state(self, auction):
         self._network()
@@ -74,6 +98,74 @@ class MemoryStore:
         with self.lock:
             self.bids[auction.id] = [bid for bid in self.bids[auction.id] if bid[1] != bid_id]
         self._network()
+
+
+class AppTest(unittest.TestCase):
+    """Konsola i GUI na atrapie bazy."""
+
+    def setUp(self):
+        self.store = MemoryStore(0)
+
+    def test_konkretna_kwota(self):
+        auction = new_auction(self.store, "Mustang", "1000", "100", "60")
+        self.assertEqual(place_bid(self.store, auction, "Ala", "1000")[0], ACCEPTED)
+        self.assertEqual(place_bid(self.store, auction, "Jan", 1099)[0], TOO_LOW)
+        self.assertEqual(place_bid(self.store, auction, "Jan", 1100)[0], ACCEPTED)
+        self.assertEqual(self.store.read_top_bid(auction).price, 1100)
+        for user, amount in (("", 1200), ("Ala", "duzo"), ("Ala", -5), ("Ala", 3_000_000_000)):
+            with self.assertRaises(ValueError):
+                place_bid(self.store, auction, user, amount)
+
+    def test_stan_aukcji(self):
+        auction = new_auction(self.store, "Mustang", timeout=5)
+        self.assertEqual(describe(self.store, auction)["status"], "trwa")
+        for seconds, status in ((5.1, "rozstrzyganie"), (5.3, "koniec")):
+            old = auction._replace(created_at=auction.created_at - seconds)
+            self.assertEqual(describe(self.store, old)["status"], status)
+
+    def test_konsola(self):
+        ala, jan = Console(self.store, "Ala"), Console(self.store, "Jan")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            ala.run("nowa Ford Mustang; 500; 50; 60")
+            jan.run("lista")
+            for console, line in ((ala, "licytuj 1"), (jan, "licytuj 1 700"), (ala, "licytuj 1 600"),
+                                  (ala, "historia 1"), (ala, "licytuj 9"), (ala, "bzdura")):
+                self.assertTrue(console.run(line))
+            self.assertFalse(ala.run("koniec"))
+        for text in ("Prowadzisz z ofertą 500", "Prowadzisz z ofertą 700", "600 to za mało",
+                     "Podaj numer aukcji", "Nie znam tego polecenia"):
+            self.assertIn(text, output.getvalue())
+
+    def test_gui(self):
+        server = make_server(self.store, "127.0.0.1", 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def call(path, data=None, content_type="application/json"):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}{path}",
+                json.dumps(data).encode() if data is not None else None,
+                {"Content-Type": content_type})
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return response.status, response.read()
+            except urllib.error.HTTPError as error:
+                with error:
+                    return error.code, error.read()
+
+        self.assertIn("Aukcje w Cassandrze", call("/")[1].decode())
+        form = {"name": "Mustang", "start": "1000", "step": "100", "timeout": "60"}
+        auction = json.loads(call("/api/auctions", form)[1])["id"]
+        bid = {"auction": auction, "user": "Ala", "amount": 1200}
+        self.assertEqual(json.loads(call("/api/bid", bid)[1])["decision"], ACCEPTED)
+        state = json.loads(call("/api/state")[1])["auctions"][0]
+        self.assertEqual((state["price"], state["leader"], state["minimum"]), (1200, "Ala", 1300))
+        self.assertEqual(json.loads(call(f"/api/bids/{auction}")[1])[0]["user"], "Ala")
+        self.assertEqual(call("/api/auctions", {**form, "timeout": "1"})[0], 400)
+        self.assertEqual(call("/api/bids/zle-id")[0], 400)
+        self.assertEqual(call("/api/bid", bid, "text/plain")[0], 415)
+        self.assertEqual(call("/nie-ma")[0], 404)
 
 
 def request(start, end, user, amount, decision="przyjeta"):

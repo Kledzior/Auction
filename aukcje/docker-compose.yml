@@ -25,7 +25,7 @@ services:
     depends_on:
       cassandra2: {condition: service_healthy}
 
-  app:
+  app: &app
     image: python:3.13-slim
     profiles: [app]
     working_dir: /app
@@ -44,6 +44,12 @@ services:
       - deps:/deps
     depends_on:
       cassandra3: {condition: service_healthy}
+
+  # Licytowanie w przeglądarce: docker compose up gui
+  gui:
+    <<: *app
+    command: ["python", "gui.py", "--listen", "0.0.0.0"]
+    ports: ["8000:8000"]
 
 volumes:
   deps:

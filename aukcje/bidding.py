@@ -11,6 +11,7 @@ REJECTED = "odrzucona"     # po zapisie na szczycie była już inna oferta
 LEADING = "juz_prowadzi"   # nie przebijamy samych siebie
 ENDED = "koniec"           # minął czas od ostatniej oferty
 WITHDRAWN = "wycofana"     # zapis się nie udał albo dotarł za późno, usunęliśmy go
+TOO_LOW = "za_malo"        # podana kwota jest niższa niż minimum
 UNCERTAIN = "niepewna"     # baza nie odpowiada, nie wiemy, czy oferta w niej została
 
 DB_ERRORS = (DriverException, NoHostAvailable)
@@ -27,15 +28,24 @@ def is_over(auction, state, now, delay=0):
     return now > last + auction.timeout + (delay + CLOCK_ERROR if delay else 0)
 
 
-def _prepare(auction, state, user, jump, now):
-    """Zwraca (powód_odmowy, kwota). jump = o ile kroków ponad minimum."""
+def minimum(auction, state):
+    return state.price + auction.step if state else auction.start_price
+
+
+def _prepare(auction, state, user, jump, now, amount=None):
+    """Zwraca (powód_odmowy, kwota).
+
+    Stress test podaje jump, czyli o ile kroków ponad minimum. Człowiek podaje
+    konkretną kwotę, żeby nie zapłacić więcej, gdy cena zdążyła wzrosnąć.
+    """
     if is_over(auction, state, now):
         return ENDED, None
-    if state is None:
-        return None, auction.start_price + jump * auction.step
-    if state.leader == user:
+    if state and state.leader == user:
         return LEADING, None
-    return None, state.price + (1 + jump) * auction.step
+    lowest = minimum(auction, state)
+    if amount is None:
+        return None, lowest + jump * auction.step
+    return (TOO_LOW if amount < lowest else None), amount
 
 
 def _retry(action, attempts):
@@ -63,7 +73,7 @@ def naive_bid(store, auction, user, jump):
     return ACCEPTED, amount
 
 
-def checked_bid(store, auction, user, jump, delay=0):
+def checked_bid(store, auction, user, jump, delay=0, amount=None):
     """SELECT, INSERT, (czekanie), ponowny SELECT.
 
     Oferta liczy się dopiero wtedy, gdy po zapisie nadal jest na szczycie.
@@ -74,7 +84,7 @@ def checked_bid(store, auction, user, jump, delay=0):
     """
     state = _retry(lambda: store.read_top_bid(auction), 3)
     now = store.now()  # ten sam czas do sprawdzenia końca aukcji i do bid_id
-    refusal, amount = _prepare(auction, state, user, jump, now)
+    refusal, amount = _prepare(auction, state, user, jump, now, amount)
     if refusal:
         return refusal, amount
     bid_id = uuid_from_time(now)

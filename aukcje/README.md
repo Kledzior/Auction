@@ -1,5 +1,13 @@
 # Aukcje w Cassandrze
 
+Trzy sposoby użycia, wszystkie na tej samej logice:
+
+| Program | Do czego |
+| --- | --- |
+| `konsola.py` | licytowanie w konsoli |
+| `gui.py` | licytowanie w przeglądarce |
+| `stress.py` | automatyczne obciążenie i liczenie anomalii |
+
 Stress test porównuje trzy sposoby składania ofert i liczy anomalie.
 Nie używamy lightweight transactions.
 
@@ -49,6 +57,26 @@ Za słaby komputer? Jeden węzeł:
     docker compose up -d --wait cassandra1
     docker compose run --rm --no-deps app python stress.py --rf 1
 
+## Licytowanie
+
+Konsola (każda osoba w swoim oknie):
+
+    docker compose run --rm app python konsola.py --user Ala
+
+Przeglądarka, http://localhost:8000:
+
+    docker compose up gui
+
+Druga, niezależna kopia GUI na porcie 8001:
+
+    docker compose run --rm -p 8001:8000 app python gui.py --listen 0.0.0.0
+
+Dwie osoby na jednym komputerze: dwie karty, `/?nick=Ala` i `/?nick=Jan`. Nie ma haseł,
+nick to tylko podpis. Awarię węzła na żywo pokazuje `docker compose pause cassandra3`
+i potem `docker compose unpause cassandra3`.
+
+Konsola i GUI używają wersji z czekaniem (200 ms). Aukcje stress testu nie trafiają na ich listę.
+
 ## Test z awarią węzłów
 
     python awaria.py pause cassandra3 --seconds 4
@@ -80,5 +108,6 @@ i `podsumowanie.csv`. Ponowna analiza bez bazy: `python analyze.py logs`.
 
 ## Pliki
 
-`store.py` tabele i zapytania, `bidding.py` oba algorytmy, `stress.py` wątki i logi,
+`store.py` tabele i zapytania, `bidding.py` oba algorytmy, `common.py` wspólna część
+konsoli i GUI, `konsola.py`, `gui.py` (serwer) i `index.html` (strona), `stress.py` wątki i logi,
 `analyze.py` liczenie anomalii, `awaria.py` test z awarią węzłów, `test_aukcje.py` testy na atrapie bazy.

@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aukcje w Cassandrze</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#eef1f0, #14191a); --card: light-dark(#fff, #1e2526);
+  --text: light-dark(#17211f, #e6ecea); --muted: light-dark(#5a6a66, #98a8a4);
+  --line: light-dark(#d3dbd8, #344042); --accent: light-dark(#0b6b57, #5cc9ad);
+  --on-accent: light-dark(#fff, #0c1a17); --bad: light-dark(#b3261e, #ff9a90);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, sans-serif; }
+main, header { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+header { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: end; padding-top: 24px; }
+h1 { font-size: 1.5rem; margin: 0; flex: 1 1 240px; }
+h2 { font-size: 1.05rem; margin: 32px 0 12px; }
+label { display: grid; gap: 4px; font-size: .85rem; color: var(--muted); }
+input, button { font: inherit; border-radius: 6px; padding: 8px 12px; border: 1px solid var(--line); }
+input { background: var(--card); color: var(--text); width: 100%; }
+button { background: var(--card); color: var(--accent); border-color: var(--accent); cursor: pointer; font-weight: 600; }
+button.main { background: var(--accent); color: var(--on-accent); }
+button.link { border: 0; background: none; padding: 4px 0; font-weight: 400; justify-self: start; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#nodes { display: flex; flex-wrap: wrap; gap: 4px 16px; list-style: none; margin: 12px 0 0; padding: 0; font-size: .85rem; color: var(--muted); }
+#nodes .down { color: var(--bad); font-weight: 600; }
+#error, #form-error { color: var(--bad); font-weight: 600; margin: 12px 0 0; }
+form { display: grid; grid-template-columns: 3fr 1fr 1fr 1fr auto; gap: 12px; align-items: end; margin-top: 24px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; align-items: start; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 10px; min-width: 0; }
+.card h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.price { font-size: 2rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.leader { color: var(--muted); overflow-wrap: anywhere; }
+.mine .leader { color: var(--accent); font-weight: 600; }
+.bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+.soon .bar i { background: var(--bad); }
+.time { font-size: .85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.bids { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.bids button { padding: 8px 4px; font-variant-numeric: tabular-nums; }
+.message { margin: 0; font-size: .9rem; min-height: 1.3em; }
+.message.bad { color: var(--bad); } .message.good { color: var(--accent); font-weight: 600; }
+.history { margin: 0; padding: 0; list-style: none; font-size: .85rem; font-variant-numeric: tabular-nums; }
+.history li { display: flex; gap: 12px; padding: 4px 0; border-top: 1px solid var(--line); }
+.history span:last-child { margin-left: auto; overflow-wrap: anywhere; }
+.empty { color: var(--muted); }
+footer { height: 40px; }
+@media (max-width: 760px) { form { grid-template-columns: 1fr 1fr 1fr; } form label:first-child, form button { grid-column: 1 / -1; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Aukcje w Cassandrze</h1>
+  <label>Twój nick <input id="nick" maxlength="30" autocomplete="off" placeholder="np. Ala"></label>
+</header>
+<main>
+  <ul id="nodes" aria-label="Węzły klastra"></ul>
+  <p id="error" role="alert" hidden></p>
+  <form id="new">
+    <label>Co wystawiasz <input name="name" required maxlength="60" placeholder="Ford Mustang 1967"></label>
+    <label>Cena startowa <input name="start" type="number" min="1" value="1000" required></label>
+    <label>Krok <input name="step" type="number" min="1" value="100" required></label>
+    <label>Czas (s) <input name="timeout" type="number" min="5" max="3600" value="60" required></label>
+    <button class="main">Wystaw</button>
+  </form>
+  <p id="form-error" role="alert" hidden></p>
+  <h2>Trwające</h2>
+  <div class="grid" id="open"></div>
+  <p class="empty" id="none" hidden>Nic się teraz nie licytuje. Wystaw coś powyżej.</p>
+  <h2 id="closed-title" hidden>Zakończone</h2>
+  <div class="grid" id="closed"></div>
+</main>
+<footer></footer>
+
+<template id="card">
+  <article class="card">
+    <h3></h3>
+    <div class="price"></div>
+    <div class="leader"></div>
+    <div class="bar"><i></i></div>
+    <div class="time"></div>
+    <div class="bids"><button class="main"></button><button></button><button></button></div>
+    <p class="message" role="status"></p>
+    <button class="link" aria-expanded="false">Pokaż historię</button>
+    <ul class="history" hidden></ul>
+  </article>
+</template>
+
+<script>
+const $ = (selector, root = document) => root.querySelector(selector);
+const money = (value) => value.toLocaleString("pl-PL", { useGrouping: "always" });
+const cards = new Map();   // id aukcji -> karta; kart nie tworzymy od nowa co sekundę
+const nick = $("#nick");
+// sessionStorage, bo dwa okna przeglądarki mają być dwoma różnymi osobami
+nick.value = new URLSearchParams(location.search).get("nick") || sessionStorage.nick || "";
+nick.oninput = () => { sessionStorage.nick = nick.value; cards.forEach(draw); };
+
+async function api(path, data) {
+  const response = await fetch(path, data && {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error);
+  return result;
+}
+
+function showError(text, where = "#error") { $(where).textContent = text; $(where).hidden = !text; }
+
+function makeCard() {
+  const root = $("#card").content.cloneNode(true).firstElementChild;
+  const card = { root, open: false, busy: false };
+  root.querySelectorAll(".bids button").forEach((button) => {
+    button.onclick = () => bid(card, Number(button.value));
+  });
+  const toggle = $(".link", root);
+  toggle.onclick = () => {
+    card.open = !card.open;
+    toggle.textContent = card.open ? "Ukryj historię" : "Pokaż historię";
+    toggle.setAttribute("aria-expanded", card.open);
+    $(".history", root).hidden = !card.open;
+    loadHistory(card);
+  };
+  return card;
+}
+
+function draw(card) {
+  const { root, data } = card, me = nick.value.trim();
+  const left = Math.max(0, data.left - (performance.now() - card.at) / 1000);
+  const running = data.status === "trwa", mine = data.leader !== null && data.leader === me;
+  root.classList.toggle("mine", mine);
+  root.classList.toggle("soon", running && left < 10);
+  $("h3", root).textContent = data.name;
+  $(".price", root).textContent = money(data.price ?? data.minimum);
+  $(".leader", root).textContent = data.leader === null
+    ? (data.status === "koniec" ? "Nikt nie złożył oferty" : "Cena startowa, brak ofert")
+    : (data.status === "koniec" ? "Wygrywa " : "Prowadzi ") + data.leader + (mine ? " (Ty)" : "");
+  $(".bar", root).hidden = $(".bids", root).hidden = data.status === "koniec";
+  $(".bar i", root).style.width = 100 * Math.min(1, left / data.timeout) + "%";
+  $(".time", root).textContent = data.status === "koniec" ? "Zakończona"
+    : left > 0 ? `Koniec za ${Math.ceil(left)} s, jeśli nikt nie przebije` : "Rozstrzyganie…";
+  root.querySelectorAll(".bids button").forEach((button, i) => {
+    const amount = data.minimum + i * data.step;
+    button.value = amount;
+    button.textContent = money(amount);
+    button.setAttribute("aria-label", `Zaoferuj ${amount}`);
+    button.disabled = card.busy || mine || !running;
+  });
+}
+
+function say(card, text, kind) {
+  const message = $(".message", card.root);
+  message.textContent = text;
+  message.className = "message " + kind;
+}
+
+async function bid(card, amount) {
+  if (!nick.value.trim()) { say(card, "Najpierw wpisz nick na górze strony.", "bad"); nick.focus(); return; }
+  card.busy = true; draw(card); say(card, "Wysyłam ofertę…", "");
+  try {
+    const result = await api("/api/bid", { auction: card.data.id, user: nick.value, amount });
+    say(card, result.message, result.decision === "przyjeta" ? "good" : "bad");
+  } catch (error) { say(card, error.message, "bad"); }
+  card.busy = false;
+  refresh();
+}
+
+async function loadHistory(card) {
+  if (!card.open) return;
+  try {
+    const rows = (await api("/api/bids/" + card.data.id)).map((bid) => {
+      const row = document.createElement("li");
+      for (const text of [new Date(bid.at * 1000).toLocaleTimeString("pl-PL"), money(bid.amount), bid.user]) {
+        row.append(Object.assign(document.createElement("span"), { textContent: text }));
+      }
+      return row;
+    });
+    $(".history", card.root).replaceChildren(...(rows.length ? rows : ["Brak ofert"]));
+  } catch { /* o błędzie bazy powie refresh() */ }
+}
+
+let latest = 0;
+async function refresh() {
+  const number = ++latest;
+  try {
+    const state = await api("/api/state");
+    if (number !== latest) return;  // w międzyczasie wysłano nowsze zapytanie
+    showError("");
+    $("#nodes").replaceChildren(...state.nodes.map((node) => Object.assign(
+      document.createElement("li"), { className: node.up ? "" : "down",
+        textContent: `${node.address} ${node.up ? "działa" : "nie działa"}` })));
+    let open = 0;
+    const listed = new Set(state.auctions.map((data) => data.id));
+    cards.forEach((card, id) => { if (!listed.has(id)) { card.root.remove(); cards.delete(id); } });
+    for (const data of state.auctions.slice().reverse()) {  // nowsze trafią na górę
+      if (!cards.has(data.id)) cards.set(data.id, makeCard());
+      const card = cards.get(data.id);
+      const changed = !card.data || card.data.price !== data.price || card.data.leader !== data.leader;
+      // Zwycięzca mógł wcześniej usłyszeć "ktoś był szybszy", więc na koniec to czyścimy.
+      if (card.data && card.data.status !== data.status && data.status === "koniec") say(card, "", "");
+      const me = nick.value.trim();
+      if (me && card.data?.leader === me && data.leader !== me && data.status !== "koniec") {
+        say(card, `Twoja oferta została przebita. Prowadzi ${data.leader ?? "nikt"}.`, "bad");
+      }
+      card.data = data; card.at = performance.now();
+      draw(card);
+      if (changed) loadHistory(card);
+      const place = data.status === "koniec" ? $("#closed") : $("#open");
+      if (card.root.parentElement !== place) place.prepend(card.root);
+      open += data.status !== "koniec";
+    }
+    $("#none").hidden = open > 0;
+    $("#closed-title").hidden = open === state.auctions.length;
+  } catch (error) {
+    if (number === latest) showError(error instanceof TypeError ? "Brak połączenia z serwerem GUI." : error.message);
+  }
+}
+
+$("#new").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  try {
+    await api("/api/auctions", Object.fromEntries(new FormData(form)));
+    form.elements.name.value = "";
+    showError("", "#form-error");
+    refresh();
+  } catch (error) { showError(error.message, "#form-error"); }
+};
+
+(async function loop() { await refresh(); setTimeout(loop, 1000); })();
+setInterval(() => cards.forEach((card) => card.data && draw(card)), 250);
+</script>
+</body>
+</html>

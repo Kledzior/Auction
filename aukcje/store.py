@@ -33,7 +33,22 @@ SCHEMA = [
         auction_id uuid, amount int, bid_id timeuuid, user_name text,
         PRIMARY KEY (auction_id, amount, bid_id))
         WITH CLUSTERING ORDER BY (amount DESC, bid_id ASC)""",
+    # Lista aukcji dla konsoli i GUI, od najnowszej. Te same dane co w auctions, bo
+    # tabele robimy pod zapytania. Partycja to jeden dzień, żeby nie rosła bez końca.
+    """CREATE TABLE IF NOT EXISTS auctions_by_day (
+        day text, created_at double, auction_id uuid,
+        name text, start_price int, step int, timeout double,
+        PRIMARY KEY (day, created_at, auction_id))
+        WITH CLUSTERING ORDER BY (created_at DESC, auction_id ASC)""",
 ]
+
+
+def _day(timestamp):
+    return time.strftime("%Y-%m-%d", time.gmtime(timestamp))
+
+
+def _bid_state(row):
+    return State(row.amount, row.user_name, unix_time_from_uuid1(row.bid_id), row.bid_id)
 
 
 class CassandraStore:
@@ -70,10 +85,24 @@ class CassandraStore:
             "INSERT INTO bids (auction_id, amount, bid_id, user_name) VALUES (?, ?, ?, ?)")
         self._delete_bid = prepare(
             "DELETE FROM bids WHERE auction_id = ? AND amount = ? AND bid_id = ?")
+        self._select_auction = prepare(
+            "SELECT auction_id, name, start_price, step, timeout, created_at "
+            "FROM auctions WHERE auction_id = ?")
+        self._insert_listed = prepare(
+            "INSERT INTO auctions_by_day "
+            "(auction_id, name, start_price, step, timeout, created_at, day) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)")
+        self._select_listed = prepare(
+            "SELECT auction_id, name, start_price, step, timeout, created_at "
+            "FROM auctions_by_day WHERE day = ? LIMIT ?")
+        self._select_bids = prepare(
+            "SELECT amount, bid_id, user_name FROM bids WHERE auction_id = ? LIMIT ?")
         # Powtórzenie żadnego z tych zapytań niczego nie psuje. Sterownik musi
         # o tym wiedzieć, inaczej nie wyśle ich do drugiego węzła.
         for statement in (self._insert_auction, self._select_state, self._update_state,
-                          self._select_top, self._insert_bid, self._delete_bid):
+                          self._select_top, self._insert_bid, self._delete_bid,
+                          self._select_auction, self._insert_listed, self._select_listed,
+                          self._select_bids):
             statement.is_idempotent = True
 
         self._clock_offset = self._measure_clock()
@@ -103,10 +132,32 @@ class CassandraStore:
         """Czas bazy. monotonic() nie reaguje na zmianę daty na tym komputerze."""
         return time.monotonic() + self._clock_offset
 
-    def create_auction(self, name, start_price, step, timeout):
+    # --- aukcje ---
+
+    def create_auction(self, name, start_price, step, timeout, listed=False):
+        """listed: czy pokazać na liście. Stress test nie chce tam swoich aukcji."""
         auction = Auction(uuid.uuid4(), name, start_price, step, timeout, self.now())
         self._session.execute(self._insert_auction, auction)
+        if listed:
+            self._session.execute(self._insert_listed, (*auction, _day(auction.created_at)))
         return auction
+
+    def get_auction(self, auction_id):
+        row = self._session.execute(self._select_auction, (auction_id,)).one()
+        return Auction(*row) if row else None
+
+    def list_auctions(self, limit=20):
+        """Najnowsze aukcje z dziś i wczoraj."""
+        auctions = []
+        for day in (_day(self.now()), _day(self.now() - 86400)):
+            auctions += [Auction(*row) for row in
+                         self._session.execute(self._select_listed, (day, limit))]
+        return auctions[:limit]
+
+    def nodes(self):
+        """Węzły klastra i to, czy sterownik uważa je za działające."""
+        return sorted((host.address, bool(host.is_up))
+                      for host in self._cluster.metadata.all_hosts())
 
     # --- wersja naiwna ---
 
@@ -121,9 +172,12 @@ class CassandraStore:
 
     def read_top_bid(self, auction):
         row = self._session.execute(self._select_top, (auction.id,)).one()
-        if row is None:
-            return None
-        return State(row.amount, row.user_name, unix_time_from_uuid1(row.bid_id), row.bid_id)
+        return _bid_state(row) if row else None
+
+    def read_bids(self, auction, limit=10):
+        """Najwyższe oferty, od zwycięskiej w dół."""
+        return [_bid_state(row) for row in
+                self._session.execute(self._select_bids, (auction.id, limit))]
 
     def insert_bid(self, auction, amount, bid_id, user):
         self._session.execute(self._insert_bid, (auction.id, amount, bid_id, user))
